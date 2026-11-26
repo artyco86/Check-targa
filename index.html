@@ -19,11 +19,25 @@
     h1 { font-size: 26px; margin-bottom: 6px; }
     p { color: #4b5563; margin-top: 0; }
 
+    .contenitore-video { position: relative; }
+
     video {
       width: 100%;
       max-height: 460px;
       border-radius: 14px;
       background: #000;
+      display: block;
+    }
+
+    .riquadro {
+      position: absolute;
+      left: 15%;
+      top: 35%;
+      width: 70%;
+      height: 30%;
+      border: 3px solid #22c55e;
+      border-radius: 10px;
+      pointer-events: none;
     }
 
     .azioni {
@@ -88,9 +102,12 @@
 
 <body>
   <h1>Controllo autorizzazione veicolo</h1>
-  <p>Inquadra la targa, controlla o correggi il testo rilevato, poi premi “Verifica autorizzazione”.</p>
+  <p>Allinea la targa al riquadro verde, premi “Leggi targa”, controlla il testo e poi “Verifica autorizzazione”.</p>
 
-  <video id="camera" autoplay playsinline muted></video>
+  <div class="contenitore-video">
+    <video id="camera" autoplay playsinline muted></video>
+    <div class="riquadro"></div>
+  </div>
   <canvas id="foto" hidden></canvas>
 
   <div class="azioni">
@@ -112,6 +129,8 @@
   <script>
     const URL_APPS_SCRIPT = "https://script.google.com/a/macros/konecta.com/s/AKfycbzfJdOi2DWcz_oHu52m_Ww4reepIj3qNl18qS6xSIfBglXBKlwrkmXpaNVEl2QI7N__9A/exec";
 
+    const SOGLIA_BIANCO_NERO = 130;
+
     const video = document.getElementById("camera");
     const canvas = document.getElementById("foto");
     const campoTarga = document.getElementById("targa");
@@ -120,62 +139,148 @@
     const btnLeggi = document.getElementById("leggi");
     const btnVerifica = document.getElementById("verifica");
 
+    let stream = null;
+    let workerOCR = null;
+
     btnAvvia.addEventListener("click", async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-  video: {
-    facingMode: { exact: "environment" },
-    width: { ideal: 1920 },
-    height: { ideal: 1080 }
-  },
-  audio: false
-});
+        if (stream) {
+          stream.getTracks().forEach(t => t.stop());
+        }
 
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { exact: "environment" },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 }
+            },
+            audio: false
+          });
+        } catch (erroreEsatto) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              width: { ideal: 1920 },
+              height: { ideal: 1080 }
+            },
+            audio: false
+          });
+        }
 
         video.srcObject = stream;
         btnLeggi.disabled = false;
 
-        mostra("Fotocamera avviata. Inquadra la targa.", "attesa");
+        mostra("Fotocamera avviata. Allinea la targa al riquadro verde.", "attesa");
       } catch (errore) {
         mostra(
           "Impossibile accedere alla fotocamera.<br>" +
-          "Controlla i permessi della webcam in Chrome e assicurati di aver aperto questa pagina direttamente, non dentro un iframe.",
+          "Controlla i permessi in Safari/Chrome e apri la pagina direttamente, non dentro un iframe.",
           "no"
         );
       }
     });
 
+    async function ottieniWorker() {
+      if (!workerOCR) {
+        workerOCR = await Tesseract.createWorker("eng");
+        await workerOCR.setParameters({
+          tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+          tessedit_pageseg_mode: "7"
+        });
+      }
+      return workerOCR;
+    }
+
+    function preparaImmagine() {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+
+      const sx = vw * 0.15;
+      const sy = vh * 0.35;
+      const sw = vw * 0.70;
+      const sh = vh * 0.30;
+
+      const scala = 2;
+      canvas.width = Math.round(sw * scala);
+      canvas.height = Math.round(sh * scala);
+
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = img.data;
+
+      for (let i = 0; i < d.length; i += 4) {
+        const grigio = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        const v = grigio > SOGLIA_BIANCO_NERO ? 255 : 0;
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function estraiTargaItaliana(testo) {
+      const pulito = String(testo || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+      const trovata = pulito.match(/[A-Z]{2}[0-9]{3}[A-Z]{2}/);
+      if (trovata) return trovata[0];
+
+      const daNumeroALettera = { "0": "O", "1": "I", "5": "S", "8": "B", "2": "Z" };
+      const daLetteraANumero = { "O": "0", "I": "1", "S": "5", "B": "8", "Z": "2", "G": "6", "L": "1" };
+
+      for (let i = 0; i + 7 <= pulito.length; i++) {
+        const c = pulito.slice(i, i + 7).split("");
+
+        [0, 1, 5, 6].forEach(p => {
+          if (daNumeroALettera[c[p]]) c[p] = daNumeroALettera[c[p]];
+        });
+
+        [2, 3, 4].forEach(p => {
+          if (daLetteraANumero[c[p]]) c[p] = daLetteraANumero[c[p]];
+        });
+
+        const candidata = c.join("");
+        if (/^[A-Z]{2}[0-9]{3}[A-Z]{2}$/.test(candidata)) return candidata;
+      }
+
+      return "";
+    }
+
     btnLeggi.addEventListener("click", async () => {
       try {
         mostra("Elaborazione immagine…", "attesa");
+        btnLeggi.disabled = true;
 
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        canvas.getContext("2d").drawImage(video, 0, 0);
+        preparaImmagine();
 
-        const risultato = await Tesseract.recognize(canvas, "eng");
-        const targaRilevata = normalizzaTarga(risultato.data.text);
+        const worker = await ottieniWorker();
+        const risultato = await worker.recognize(canvas);
 
-        if (!targaRilevata) {
+        const grezzo = risultato.data.text;
+        const targa = estraiTargaItaliana(grezzo);
+
+        btnLeggi.disabled = false;
+        btnVerifica.disabled = false;
+
+        if (!targa) {
+          campoTarga.value = normalizzaTarga(grezzo);
           mostra(
-            "Nessuna targa riconosciuta.<br>Inseriscila manualmente nel campo qui sotto.",
+            "Formato targa non riconosciuto (letto: <b>" + normalizzaTarga(grezzo) + "</b>).<br>" +
+            "Riprova allineando la targa nel riquadro verde, oppure correggila a mano.",
             "no"
           );
-          btnVerifica.disabled = false;
-          campoTarga.focus();
           return;
         }
 
-        campoTarga.value = targaRilevata;
-        btnVerifica.disabled = false;
-
+        campoTarga.value = targa;
         mostra(
-          "Targa rilevata: <b>" + targaRilevata + "</b><br>" +
+          "Targa rilevata: <b>" + targa + "</b><br>" +
           "Controlla il testo e premi “Verifica autorizzazione”.",
           "attesa"
         );
 
       } catch (errore) {
+        btnLeggi.disabled = false;
         mostra("Errore durante la lettura: " + errore.message, "no");
       }
     });
@@ -199,9 +304,7 @@
       try {
         const risposta = await fetch(URL_APPS_SCRIPT, {
           method: "POST",
-          headers: {
-            "Content-Type": "text/plain;charset=utf-8"
-          },
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify({ targa: targa })
         });
 
@@ -235,6 +338,11 @@
           "Note: " + (risposta.note || "—") +
           "</span>";
 
+      } else if (risposta.esito === "ERRORE") {
+        esito.className = "no";
+        esito.style.display = "block";
+        esito.innerHTML = "⚠️ " + (risposta.messaggio || "Errore nella verifica.");
+
       } else {
         esito.className = "no";
         esito.style.display = "block";
@@ -252,3 +360,4 @@
   </script>
 </body>
 </html>
+    
